@@ -38,6 +38,17 @@ export interface MediamtxPathState {
   recording?: boolean;
   /** Modele de chemin d'enregistrement, si l'enregistrement est actif. */
   recordingPath?: string;
+  /**
+   * Nombre de sources qui tentent de publier sur ce chemin.
+   *
+   * Valant plus de 1, c'est un conflit d'adresse : MediaMTX n'accepte qu'un
+   * publieur par chemin, refuse les autres, et ceux-ci reessaient sans fin.
+   * C'est la cause des « deconnexions en chaine » quand deux cameras sont
+   * reglees sur la meme adresse.
+   */
+  publisherCount?: number;
+  /** Adresses des sources en conflit, quand `publisherCount` depasse 1. */
+  publisherAddrs?: string[];
 }
 
 /** Nom lisible d'un logiciel de diffusion, d'apres son user-agent RTMP. */
@@ -126,10 +137,26 @@ export class MediamtxManager extends EventEmitter {
       if (paths === null) return null;
 
       // Une entree par chemin publie : adresse et logiciel de la source.
+      //
+      // On compte aussi les SOURCES par chemin. MediaMTX n'accepte qu'un seul
+      // publieur par adresse : quand deux appareils publient sur le meme
+      // chemin (deux cameras reglees sur la meme adresse), il accepte le
+      // premier et REFUSE l'autre, qui reessaie sans fin — d'ou des
+      // deconnexions en chaine. Compteur a l'appui, StreamControl peut le dire
+      // au lieu de laisser l'operateur chercher.
       const publishers = new Map<string, { remoteAddr?: string; userAgent?: string }>();
+      const publisherCounts = new Map<string, number>();
+      const publisherAddrs = new Map<string, string[]>();
       for (const entry of connections?.items ?? []) {
         const path = typeof entry.path === 'string' ? entry.path : '';
         if (!path) continue;
+        publisherCounts.set(path, (publisherCounts.get(path) ?? 0) + 1);
+        const addr = typeof entry.remoteAddr === 'string' ? entry.remoteAddr : '';
+        if (addr) {
+          const list = publisherAddrs.get(path) ?? [];
+          if (!list.includes(addr)) list.push(addr);
+          publisherAddrs.set(path, list);
+        }
         publishers.set(path, {
           remoteAddr: typeof entry.remoteAddr === 'string' ? entry.remoteAddr : undefined,
           userAgent: typeof entry.userAgent === 'string' ? entry.userAgent : undefined,
@@ -173,6 +200,8 @@ export class MediamtxManager extends EventEmitter {
           userAgent: publisher?.userAgent,
           recording: recording.has(name),
           recordingPath: recording.get(name),
+          publisherCount: publisherCounts.get(name) ?? 0,
+          publisherAddrs: publisherAddrs.get(name) ?? [],
         };
       });
     } catch {

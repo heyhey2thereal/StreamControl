@@ -196,6 +196,17 @@ function EndpointCard({
               <span className="proto-tag">{protocolLabel}</span>
               {endpoint.streamKey ? <span className="key-tag">{t('streams.keyRequired')}</span> : null}
               {!endpoint.enabled ? <span className="key-tag off">{t('streams.disabled')}</span> : null}
+              {(status.sourceCount ?? 0) > 1 ? (
+                <span
+                  className="key-tag off"
+                  title={t('streams.sourceConflictHint', {
+                    count: status.sourceCount ?? 0,
+                    addresses: (status.sourceAddrs ?? []).join(', ') || t('streams.sourceConflictUnknown'),
+                  })}
+                >
+                  {t('streams.sourceConflict', { count: status.sourceCount ?? 0 })}
+                </span>
+              ) : null}
               {status.recording ? (
                 <span className="rec-tag" title={status.recordingPath ?? ''}>
                   <span className="rec-dot on" aria-hidden />

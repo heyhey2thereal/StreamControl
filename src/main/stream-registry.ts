@@ -179,6 +179,10 @@ export class StreamRegistry extends EventEmitter {
       recording?: boolean;
       /** Modele de chemin d'enregistrement, si actif. */
       recordingPath?: string;
+      /** Nombre de sources qui publient sur ce chemin (conflit si > 1). */
+      sourceCount?: number;
+      /** Adresses des sources en conflit. */
+      sourceAddrs?: string[];
     },
   ): void {
     const status = this.statuses.get(id) ?? this.emptyStatus(id);
@@ -191,6 +195,8 @@ export class StreamRegistry extends EventEmitter {
     status.publisher = state.publisher;
     status.recording = state.recording === true;
     status.recordingPath = state.recordingPath;
+    status.sourceCount = state.sourceCount ?? 0;
+    status.sourceAddrs = state.sourceAddrs ?? [];
     if (state.width) status.videoWidth = state.width;
     if (state.height) status.videoHeight = state.height;
 

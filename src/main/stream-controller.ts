@@ -157,6 +157,23 @@ export class StreamController extends EventEmitter {
    */
   private readonly disconnectedAt = new Map<string, number>();
   /**
+   * Instant des dernieres reprises de publication, par chemin.
+   *
+   * Sert a reperer une camera qui se reconnecte en boucle. On ne garde que les
+   * reprises de la derniere minute : au-dela, c'est une connexion normale.
+   */
+  private readonly reconnections = new Map<string, number[]>();
+  /**
+   * Derniere adresse de source vue sur un chemin, et deja signalee ou non.
+   *
+   * MediaMTX n'accepte qu'un publieur par chemin : quand une seconde source
+   * arrive, il EJECTE la premiere (« closing existing publisher ») et garde la
+   * nouvelle. Deux cameras sur la meme adresse se remplacent donc en boucle, et
+   * l'image saute sans arret. On reperera ce va-et-vient en regardant si
+   * l'adresse de la source change souvent sur un meme chemin.
+   */
+  private readonly lastSourceAddr = new Map<string, { addr: string; changes: number; flagged: boolean }>();
+  /**
    * Instant (ms) ou la publication COURANTE a commence, par identifiant de flux.
    *
    * Sert a ignorer, sans rien supprimer, les segments d'une publication
@@ -361,10 +378,22 @@ export class StreamController extends EventEmitter {
         recordingPath: this.settings.get().replay.enabled
           ? this.capture.currentFile(endpoint.id)
           : live?.recordingPath,
+        // Conflit d'adresse : plusieurs sources sur le meme chemin. On le
+        // remonte pour que l'interface le signale, au lieu de laisser
+        // l'operateur croire a une panne de camera.
+        sourceCount: live?.publisherCount ?? 0,
+        sourceAddrs: live?.publisherAddrs ?? [],
       });
     }
 
     this.reportConnections(paths);
+
+    // Va-et-vient de sources sur une meme adresse : deux cameras reglees sur
+    // le meme chemin se remplacent en boucle (MediaMTX ejecte la precedente).
+    for (const endpoint of this.registry.list()) {
+      const live = byName.get(endpoint.path);
+      if (live) this.noteSourceChange(endpoint.path, endpoint.name, live.remoteAddr);
+    }
     this.reportUnknownPublishers(paths);
     // Le cache des durees de replay suit le direct. Il est desormais bon
     // marche (la duree d'un segment clos est gardee), donc on le rafraichit a
@@ -430,6 +459,12 @@ export class StreamController extends EventEmitter {
 
       if (connected) {
         this.connected.add(entry.name);
+        // Detection des reconnexions en rafale. Une camera qui se connecte et
+        // se deconnecte sans arret (le cas constate avec trois telephones) ne
+        // doit pas passer inapercue : on compte les reprises sur une fenetre
+        // courte, et on explique les causes probables au lieu de laisser
+        // l'operateur croire a une panne materielle.
+        this.noteReconnection(entry.name, endpoint.name);
         // Une NOUVELLE publication commence : seule sa memoire doit compter.
         // MediaMTX ne purge les segments de la precedente qu'apres
         // `recordDeleteAfter` ; ils gonflaient la duree annoncee (un flux
@@ -478,7 +513,76 @@ export class StreamController extends EventEmitter {
   }
 
   /**
-   * Signale les sources qui publient sur une adresse inconnue.
+   * Repere les sources qui se remplacent sur un meme chemin.
+   *
+   * MediaMTX n'accepte qu'UN publieur par adresse : a l'arrivee d'une seconde
+   * source, il ejecte la premiere. Deux cameras (ou deux telephones) reglees
+   * sur la meme adresse se remplacent donc sans arret, et l'image saute en
+   * permanence. Un seul changement d'adresse de source pendant la publication
+   * suffit a le prouver, puisque MediaMTX n'admet qu'un publieur.
+   */
+  private noteSourceChange(streamPath: string, streamName: string, addr: string | undefined): void {
+    if (!addr) return;
+    const previous = this.lastSourceAddr.get(streamPath);
+    if (!previous) {
+      this.lastSourceAddr.set(streamPath, { addr, changes: 0, flagged: false });
+      return;
+    }
+    if (previous.addr === addr) return;
+
+    const changes = previous.changes + 1;
+    // UN changement d'adresse de source pendant une meme publication suffit :
+    // MediaMTX n'accepte qu'un publieur par chemin, donc la seule facon dont
+    // l'adresse change est qu'une AUTRE source ait pris la place (la premiere
+    // est ejectee). Attendre davantage laisserait l'operateur devant une image
+    // qui saute sans explication.
+    this.lastSourceAddr.set(streamPath, { addr, changes, flagged: true });
+
+    if (!previous.flagged) {
+      this.logger.warn(
+        'streams',
+        `La source de "/${streamPath}" a change en cours de publication ` +
+          `(${previous.addr} puis ${addr}). MediaMTX n'accepte qu'une source par adresse : ` +
+          `une AUTRE source publie donc sur la meme adresse, et les deux se remplacent sans ` +
+          `arret (image qui saute, deconnexions en chaine). Donnez une adresse DIFFERENTE ` +
+          `a chaque camera (onglet Flux), puis republiez.`,
+      );
+    }
+  }
+
+  /**
+   * Signale une camera qui se reconnecte sans arret.
+   *
+   * Trois telephones en RTMP qui « se deconnectent a la suite » ont une cause
+   * bien plus souvent logicielle que materielle :
+   * - plusieurs sources sur la MEME adresse (MediaMTX n'en accepte qu'une) ;
+   * - une adresse differente de celle affichee par StreamControl ;
+   * - une cle de flux differente ;
+   * - un debit que le Wi-Fi ne tient pas (la source abandonne et recommence).
+   *
+   * On compte les reprises : au-dela de 3 en une minute, on l'explique.
+   */
+  private noteReconnection(streamPath: string, streamName: string): void {
+    const now = Date.now();
+    const recent = (this.reconnections.get(streamPath) ?? []).filter((at) => now - at < 60_000);
+    recent.push(now);
+    this.reconnections.set(streamPath, recent);
+
+    // On ne previent qu'au franchissement du seuil, pas a chaque reprise.
+    if (recent.length !== 4) return;
+    this.logger.warn(
+      'streams',
+      `"${streamName}" s'est reconnecte ${recent.length} fois en une minute. ` +
+        `Causes probables, dans l'ordre : 1) une AUTRE source publie deja sur /${streamPath} ` +
+        `(une seule source acceptee par adresse) ; 2) la source ne vise pas exactement ` +
+        `rtmp://<IP du poste>:<port>/${streamPath} ; 3) le Wi-Fi ne tient pas le debit ` +
+        `(baissez la qualite de la camera ou rapprochez-la du routeur).`,
+    );
+  }
+
+  /**
+   * Signale les sources qui publient sur une adresse inconnue, et les conflits
+   * d'adresse (plusieurs sources sur le meme chemin).
    *
    * Le message n'est ecrit qu'une fois par chemin : sans cela, l'interrogation
    * periodique remplirait le journal.
@@ -487,6 +591,30 @@ export class StreamController extends EventEmitter {
     const known = new Set(this.registry.list().map((endpoint) => endpoint.path));
     for (const entry of paths) {
       if (!entry.online) continue;
+
+      // Conflit d'adresse : plusieurs sources sur le MEME chemin. MediaMTX
+      // n'accepte qu'un publieur par adresse ; les autres sont refuses et
+      // reessaient sans fin (deconnexions en chaine). On le dit clairement,
+      // avec les adresses en cause : c'est la premiere chose a verifier quand
+      // « tout se deconnecte tout le temps ».
+      if ((entry.publisherCount ?? 0) > 1) {
+        const key = `conflit:${entry.name}`;
+        if (!this.reportedUnknown.has(key)) {
+          this.reportedUnknown.add(key);
+          const addrs = (entry.publisherAddrs ?? []).join(', ');
+          this.logger.warn(
+            'streams',
+            `${entry.publisherCount} sources publient sur la MEME adresse "/${entry.name}"` +
+              (addrs ? ` (${addrs})` : '') +
+              `. MediaMTX n'accepte qu'une source par adresse : les autres sont refusees ` +
+              `et se reconnectent sans fin. Donnez une adresse DIFFERENTE a chaque camera ` +
+              `(onglet Flux), puis republiez.`,
+          );
+        }
+      } else {
+        this.reportedUnknown.delete(`conflit:${entry.name}`);
+      }
+
       if (known.has(entry.name)) {
         this.reportedUnknown.delete(entry.name);
         continue;

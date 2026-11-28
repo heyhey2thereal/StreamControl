@@ -903,6 +903,16 @@ export interface StreamStatus {
   recording: boolean;
   /** Dossier ou les fichiers de ce flux sont ecrits, si l'enregistrement est actif. */
   recordingPath?: string;
+  /**
+   * Nombre de sources qui publient (ou tentent de publier) sur cette adresse.
+   *
+   * Plus de 1 signale un conflit : MediaMTX n'accepte qu'un publieur par
+   * adresse, refuse les autres, et ceux-ci se reconnectent sans fin. C'est la
+   * cause des deconnexions en chaine quand deux cameras partagent une adresse.
+   */
+  sourceCount?: number;
+  /** Adresses des sources en conflit, quand `sourceCount` depasse 1. */
+  sourceAddrs?: string[];
 }
 
 /** Toutes les URL utiles d'une adresse, pour l'affichage et la copie. */
