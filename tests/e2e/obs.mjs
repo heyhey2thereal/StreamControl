@@ -209,6 +209,26 @@ try {
     JSON.stringify(gridSources.map((i) => `${i.inputSettings?.width}x${i.inputSettings?.height}`)),
   );
 
+  // Reglages anti-lag : une source n'est delogee que hors scene, ne se recharge
+  // pas a chaque bascule, et dessine au plus 30 images/s. Sans cela, OBS
+  // decodait TOUTES les sources de TOUTES les scenes (6 images pour trois
+  // scenes), et rendait chacune a 60 fps.
+  check(
+    'les sources sont delogees hors scene',
+    gridSources.every((i) => i.inputSettings?.shutdown === true),
+    JSON.stringify(gridSources.map((i) => i.inputSettings?.shutdown)),
+  );
+  check(
+    'les sources ne se rechargent pas a chaque bascule',
+    gridSources.every((i) => i.inputSettings?.restart_when_active === false),
+    JSON.stringify(gridSources.map((i) => i.inputSettings?.restart_when_active)),
+  );
+  check(
+    'les sources dessinent au plus 30 images par seconde',
+    gridSources.every((i) => i.inputSettings?.fps_custom === true && i.inputSettings?.fps === 30),
+    JSON.stringify(gridSources.map((i) => i.inputSettings?.fps)),
+  );
+
   // Une seule adresse : plein cadre.
   const single = await c.evaluate(
     `window.streamcontrol.obsConfigureScene('Scene grille', ${JSON.stringify([{ id: twoIds[0] }])})`,

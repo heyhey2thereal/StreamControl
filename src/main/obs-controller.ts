@@ -643,12 +643,26 @@ export class ObsController extends EventEmitter {
           url: sourceUrl,
           width: cell.width,
           height: cell.height,
-          // La source reste chargee meme quand la scene n'est pas visible : le
-          // flux est deja pret quand on bascule dessus.
-          shutdown: false,
-          // Recharger la page quand la scene devient active : la lecture
-          // repart proprement au lieu de reprendre un tampon figé.
-          restart_when_active: true,
+          // La source est DELOGEE quand sa scene n'est plus affichee.
+          //
+          // C'est le levier le plus efficace contre le lag. Avec `false`, OBS
+          // gardait TOUTES les sources de TOUTES les scenes en lecture : une
+          // scene a 1 flux plus une scene a 2 flux plus une scene a 3 flux
+          // faisaient decoder 6 images en meme temps. Le decodeur du navigateur
+          // sature alors, et tout se met a saccader — c'est exactement le
+          // symptome constate des 3 flux. La contrepartie est une seconde de
+          // reprise a la bascule de scene, ce qui est sans commune mesure.
+          shutdown: true,
+          // On ne recharge pas la page a chaque bascule : le rechargement
+          // relancait la connexion au flux, d'ou une saccade a chaque
+          // changement de scene.
+          restart_when_active: false,
+          // Rendu a 30 images/s au maximum. La valeur par defaut d'OBS (60)
+          // faisait dessiner chaque source deux fois plus que necessaire, alors
+          // que les flux sont a 25-30 images/s : trois sources a 60 fps
+          // pesaient le double, pour aucune image supplementaire.
+          fps_custom: true,
+          fps: 30,
         };
 
         if (await this.inputExists(inputName)) {

@@ -218,6 +218,9 @@ export function renderPlayerPage(options: PlayerPageOptions): string {
   // comportement par defaut (message d'attente de StreamControl). Fourni :
   // ecran noir ou message personnalise, pour les cellules de scene OBS.
   var OFFLINE = ${JSON.stringify(options.offline ?? null)};
+  // Mode « cellule de scene » : la page est affichee dans une source navigateur
+  // d'OBS, plusieurs fois en meme temps. Le rendu doit alors etre econome.
+  var COMPACT = ${options.compact ? 'true' : 'false'};
 
   // Tout passe par notre serveur : les ports HTTP de MediaMTX n'ecoutent que
   // sur la boucle locale, donc rien ne doit pointer directement dessus.
@@ -547,24 +550,39 @@ export function renderPlayerPage(options: PlayerPageOptions): string {
     stats.textContent = T.liveHls;
 
     if (window.Hls && window.Hls.isSupported()) {
-      hls = new window.Hls({
-        // Peu de tentatives : une source absente doit afficher un message,
-        // pas remplir le journal de requetes repetees.
-        manifestLoadingMaxRetry: 2,
-        levelLoadingMaxRetry: 2,
-        fragLoadingMaxRetry: 2,
-        manifestLoadingRetryDelay: 1000,
-        // Mode faible latence : hls.js lit alors les parties de 200 ms et
-        // maintient l'image a environ une seconde du direct.
-        lowLatencyMode: true,
-        // On vit au plus pres du direct : on ne garde qu'un segment d'avance,
-        // et on rattrape le direct des qu'on prend du retard, en accelerant
-        // legerement la lecture plutot qu'en sautant une image.
-        liveSyncDurationCount: 1,
-        liveMaxLatencyDurationCount: 4,
-        maxLiveSyncPlaybackRate: 1.5,
-        backBufferLength: 0,
-      });
+      // En cellule de scene, plusieurs pages lisent en meme temps sur la meme
+      // machine : on cherche l'economie. Le mode faible latence de hls.js
+      // decoupe le flux en parties de 200 ms et reevalue la playlist en
+      // permanence — c'est le poste de consommation principal, multiplie par le
+      // nombre de cellules. On le desactive donc, en gardant un tampon court
+      // (une image reste a environ deux secondes du direct, ce qui est
+      // imperceptible dans une scene).
+      var config = COMPACT
+        ? {
+            manifestLoadingMaxRetry: 2,
+            levelLoadingMaxRetry: 2,
+            fragLoadingMaxRetry: 2,
+            manifestLoadingRetryDelay: 1000,
+            lowLatencyMode: false,
+            liveSyncDurationCount: 3,
+            liveMaxLatencyDurationCount: 6,
+            backBufferLength: 0,
+            enableWorker: true,
+          }
+        : {
+            manifestLoadingMaxRetry: 2,
+            levelLoadingMaxRetry: 2,
+            fragLoadingMaxRetry: 2,
+            manifestLoadingRetryDelay: 1000,
+            // Mode faible latence : hls.js lit alors les parties de 200 ms et
+            // maintient l'image a environ une seconde du direct.
+            lowLatencyMode: true,
+            liveSyncDurationCount: 1,
+            liveMaxLatencyDurationCount: 4,
+            maxLiveSyncPlaybackRate: 1.5,
+            backBufferLength: 0,
+          };
+      hls = new window.Hls(config);
       hls.loadSource(playlist);
       hls.attachMedia(video);
       hls.on(window.Hls.Events.MANIFEST_PARSED, function () {

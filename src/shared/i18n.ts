@@ -1033,6 +1033,7 @@ const fr = {
   'obs.pickAction': 'Diffuser',
   'obs.pickPlacing': 'Mise en place...',
   'obs.configure': 'Configurer OBS pour StreamControl',
+  'obs.performanceHint': "Si l'image saccade avec 2 ou 3 flux : dans OBS, ouvrez Parametres > Avance et laissez la « Priorite du processus » a Normale, puis Parametres > Video et choisissez un format de sortie 30 images/s. Une source navigateur decode sur le processeur : trois flux 1080p pesent lourd, deux est le confort d'un PC sans carte graphique recente.",
   'obs.configureHint':
     "Renseigne le service « Personnalise » d'OBS avec l'adresse RTMP de votre premiere adresse, puis enregistre. Il ne reste qu'a cliquer sur Demarrer la diffusion dans OBS.",
   'thanks.title': 'Merci a MediaMTX',
@@ -2399,6 +2400,8 @@ const en: Record<TranslationKey, string> = {
   'obs.pickAction': 'Broadcast',
   'obs.pickPlacing': 'Placing...',
   'obs.configure': 'Configure OBS for StreamControl',
+  'obs.performanceHint':
+    'If the picture stutters with 2 or 3 streams: in OBS, open Settings > Advanced and leave the process priority at Normal, then Settings > Video and pick a 30 fps output format. A browser source decodes on the CPU: three 1080p streams are heavy, and two is comfortable on a PC without a recent graphics card.',
   'obs.configureHint':
     'Fills the OBS "Custom" service with the RTMP address of your first stream, then saves it. All that is left is to click Start Streaming in OBS.',
   'thanks.title': 'Thanks to MediaMTX',

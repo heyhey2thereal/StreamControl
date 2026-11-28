@@ -330,6 +330,11 @@ export function ObsView({ sc }: { sc: StreamControl }) {
                 </button>
               </div>
               <div className="hint" style={{ marginTop: 8 }}>{t('obs.configureHint')}</div>
+              {/* Le lag a partir de 2-3 flux vient presque toujours du decodage
+                  : OBS decode chaque source navigateur sur le processeur, sauf
+                  si le rendu materiel est actif. On le dit ici, plutot que de
+                  laisser l'operateur chercher. */}
+              <div className="hint" style={{ marginTop: 8 }}>{t('obs.performanceHint')}</div>
               <div className="hint" style={{ marginTop: 8 }}>
                 {t('obs.serverNote')} <code>Outils &gt; WebSocket Server Settings</code>, {t('obs.serverNote2')}
               </div>
