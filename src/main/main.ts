@@ -184,6 +184,10 @@ const webPages = new WebPagesServer({
     // Replay a la demande depuis un appareil : l'extrait est prepare dans un
     // dossier temporaire, telecharge par l'appareil, puis supprime.
     buildReplay: (id, options) => streams.buildReplay(id, options),
+    // Duree de replay deja connue : lecture synchrone du cache, sans disque.
+    // Le panneau distant interroge l'etat toutes les 2 s ; relire le tampon a
+    // chaque fois saturait le disque du poste pendant le direct.
+    getReplaySeconds: (id) => streams.replaySecondsFor(id),
   },
 });
 

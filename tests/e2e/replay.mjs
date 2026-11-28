@@ -242,9 +242,13 @@ try {
     const v = document.querySelector('.replay-preview video');
     return v ? v.duration : -1;
   })()`);
+  // Le lecteur affiche la duree du CLIP : elle doit correspondre a la memoire,
+  // a la croissance pres (le tampon continue pendant la mesure, et un petit
+  // tampon grandit vite). Le defaut corrige affichait une duree SANS RAPPORT
+  // (par exemple 56 s pour 34 s de memoire) : on borne donc l'ecart.
   check(
     'la duree du lecteur correspond a la memoire disponible',
-    Number.isFinite(previewDuration) && previewDuration >= availNow - 1.5,
+    Number.isFinite(previewDuration) && Math.abs(previewDuration - availNow) <= 4,
     `lecteur ${previewDuration} s vs disponible ${availNow} s`,
   );
 

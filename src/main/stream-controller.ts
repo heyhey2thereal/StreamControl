@@ -65,6 +65,25 @@ const VIEWER_WINDOW_OPTIONS = {
 const LIVE_POLL_INTERVAL_MS = 1500;
 
 /**
+ * Nombre maximal d'extraits assembles en meme temps.
+ *
+ * Un extrait relit le tampon sur le disque. Les laisser tous partir pendant un
+ * direct a quatre flux ralentissait MediaMTX, donc la diffusion. Deux a la
+ * fois suffisent : un extrait s'assemble en moins d'une seconde.
+ */
+const MAX_CONCURRENT_ASSEMBLIES = 2;
+
+/**
+ * Duree de validite du cache de duree de replay, en millisecondes.
+ *
+ * La boucle d'interrogation le rafraichit toutes les 1,5 s. On accepte donc une
+ * valeur de moins de 5 s : assez fraiche pour une barre qui grandit, et cela
+ * evite que l'interface du poste et le panneau distant (chacun toutes les 2 s)
+ * ne relisent le disque a chaque appel.
+ */
+const REPLAY_CACHE_FRESH_MS = 5000;
+
+/**
  * Page affichee quand la fenetre de lecture ne peut pas charger le flux.
  * Elle explique la cause probable et comment la lever, plutot que de laisser
  * une page d'erreur du navigateur.
@@ -150,8 +169,17 @@ export class StreamController extends EventEmitter {
    * que la lecture du tampon est une operation de disque.
    */
   private readonly replaySecondsCache = new Map<string, number>();
-  /** Compteur de cycles, pour rafraichir le cache moins souvent que l'etat. */
-  private pollTick = 0;
+  /** Instant du dernier calcul du cache, pour savoir s'il est encore frais. */
+  private readonly replaySecondsAt = new Map<string, number>();
+  /**
+   * Assemblage de replays en cours.
+   *
+   * Un extrait relit le tampon sur le disque. En laisser plusieurs partir en
+   * meme temps pendant le direct (quatre appareils, ou quatre angles demandes
+   * d'un coup) ralentissait MediaMTX, donc la diffusion elle-meme. On en
+   * limite le nombre ; les autres attendent leur tour.
+   */
+  private readonly assemblies = new Set<Promise<unknown>>();
 
   constructor(options: StreamControllerOptions) {
     super();
@@ -329,11 +357,11 @@ export class StreamController extends EventEmitter {
 
     this.reportConnections(paths);
     this.reportUnknownPublishers(paths);
-    // Le cache des durees de replay suit le direct, mais sans relire le disque
-    // a chaque cycle (couteux). Toutes les 3 interrogations suffit : la valeur
-    // ne sert qu'a renseigner la variable `{flux_memoire_replay}`.
-    this.pollTick += 1;
-    if (this.settings.get().replay.enabled && this.pollTick % 3 === 0) {
+    // Le cache des durees de replay suit le direct. Il est desormais bon
+    // marche (la duree d'un segment clos est gardee), donc on le rafraichit a
+    // CHAQUE cycle : le panneau distant et les variables de macro voient une
+    // duree a jour, au lieu d'une valeur vieille de plusieurs secondes.
+    if (this.settings.get().replay.enabled) {
       void this.refreshReplaySeconds();
     }
     this.emit('streams-refresh');
@@ -344,21 +372,28 @@ export class StreamController extends EventEmitter {
    *
    * On ne lit le tampon que des flux EN DIRECT : un flux arrete n'a pas de
    * memoire utile, et lire son dossier a chaque cycle serait inutile.
+   *
+   * Les flux sont traites EN PARALLELE : en serie, quatre flux de 30 segments
+   * faisaient attendre le cycle complet, et le panneau distant — qui interroge
+   * l'etat toutes les 2 s — recevait des durees de plus en plus en retard.
    */
   private async refreshReplaySeconds(): Promise<void> {
     const settings = this.settings.get();
-    for (const endpoint of this.registry.list()) {
-      if (!this.registry.getStatus(endpoint.id).publishing) {
-        this.replaySecondsCache.set(endpoint.id, 0);
-        continue;
-      }
-      try {
-        const state = await replayState(settings.replay.path, endpoint.path, settings.replay.minimumSeconds);
-        this.replaySecondsCache.set(endpoint.id, state.availableSeconds);
-      } catch {
-        // Tampon momentanement illisible : on garde la derniere valeur connue.
-      }
-    }
+    await Promise.all(
+      this.registry.list().map(async (endpoint) => {
+        if (!this.registry.getStatus(endpoint.id).publishing) {
+          this.replaySecondsCache.set(endpoint.id, 0);
+          return;
+        }
+        try {
+          const state = await replayState(settings.replay.path, endpoint.path, settings.replay.minimumSeconds);
+          this.replaySecondsCache.set(endpoint.id, state.availableSeconds);
+          this.replaySecondsAt.set(endpoint.id, Date.now());
+        } catch {
+          // Tampon momentanement illisible : on garde la derniere valeur connue.
+        }
+      }),
+    );
   }
 
   /** Duree de replay memorisee pour un flux, en secondes (lecture synchrone). */
@@ -643,12 +678,40 @@ export class StreamController extends EventEmitter {
    * Le fichier est assemble dans un dossier temporaire, jamais dans le dossier
    * des replays du poste : c'est l'appareil qui le telecharge, puis il est
    * supprime. Rien n'est ecrit sur le poste central.
+   *
+   * Les assemblages passent par une FILE (deux a la fois au maximum) : quatre
+   * appareils qui demandent un extrait en meme temps lancaient quatre lectures
+   * completes du tampon et pouvaient affamer l'encodage en cours.
    */
   async buildReplay(id: string, options: SaveReplayOptions = {}): Promise<ReplayBuild> {
     const endpoint = this.registry.get(id);
     if (!endpoint) return { ok: false, message: 'Flux inconnu.' };
     const settings = this.settings.get();
-    return buildReplay(settings, endpoint.path, this.logger, options);
+    return this.enqueueAssembly(() => buildReplay(settings, endpoint.path, this.logger, options));
+  }
+
+  /**
+   * Execute un assemblage en limitant le nombre de traitements simultanes.
+   *
+   * Les extraits lisent le tampon sur le disque : les laisser tous partir en
+   * meme temps pendant un direct a quatre flux ralentit MediaMTX, donc la
+   * diffusion elle-meme. Deux a la fois suffisent, et l'attente reste courte
+   * (un extrait de 30 s s'assemble en moins d'une seconde).
+   */
+  private async enqueueAssembly<T>(task: () => Promise<T>): Promise<T> {
+    // File d'attente simple : on attend que la place se libere. `Promise.race`
+    // sur les assemblages en cours suffit, car chacun se termine toujours
+    // (succes ou echec) et est alors retire de l'ensemble.
+    while (this.assemblies.size >= MAX_CONCURRENT_ASSEMBLIES) {
+      await Promise.race(this.assemblies).catch(() => undefined);
+    }
+    const running = (async () => task())();
+    this.assemblies.add(running);
+    try {
+      return await running;
+    } finally {
+      this.assemblies.delete(running);
+    }
   }
 
   /**
@@ -661,7 +724,7 @@ export class StreamController extends EventEmitter {
     const endpoint = this.registry.get(id);
     if (!endpoint) return { ok: false, message: 'Flux inconnu.' };
     const settings = this.settings.get();
-    return buildBufferClip(settings, endpoint.path, this.logger);
+    return this.enqueueAssembly(() => buildBufferClip(settings, endpoint.path, this.logger));
   }
 
   /** Etat du replay pour un flux : memoire disponible et pret ou non. */
@@ -669,7 +732,26 @@ export class StreamController extends EventEmitter {
     const endpoint = this.registry.get(id);
     if (!endpoint) return { active: false, availableSeconds: 0, ready: false };
     const settings = this.settings.get();
-    return replayState(settings.replay.path, endpoint.path, settings.replay.minimumSeconds);
+
+    // La boucle d'interrogation tient deja ce cache a jour (chaque cycle, en
+    // parallele, sans relire les segments clos). L'interface du poste et le
+    // panneau distant interrogent l'etat toutes les 2 s : relire le disque pour
+    // chacun saturait les lectures pendant le direct. Une valeur vieille de
+    // moins de deux cycles suffit a afficher une barre qui grandit.
+    const cached = this.replaySecondsCache.get(id);
+    const fresh = Date.now() - (this.replaySecondsAt.get(id) ?? 0) < REPLAY_CACHE_FRESH_MS;
+    if (cached !== undefined && fresh) {
+      return {
+        active: cached > 0,
+        availableSeconds: cached,
+        ready: cached >= settings.replay.minimumSeconds,
+      };
+    }
+
+    const state = await replayState(settings.replay.path, endpoint.path, settings.replay.minimumSeconds);
+    this.replaySecondsCache.set(id, state.availableSeconds);
+    this.replaySecondsAt.set(id, Date.now());
+    return state;
   }
 
   /** Duree de replay disponible pour un flux, en secondes. */

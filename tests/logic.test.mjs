@@ -1152,6 +1152,67 @@ test('le tampon ecarte les segments de la publication precedente', async () => {
 });
 
 /**
+ * La duree d'un segment deja lue n'est pas relue a chaque interrogation.
+ *
+ * Le defaut corrige : chaque interrogation de la memoire (interface du poste
+ * toutes les 2 s, panneau distant toutes les 2 s) relisait l'en-tete de tous
+ * les segments. Avec quatre flux de 30 segments, cela representait ~23 Mo de
+ * disque toutes les 2 s pendant le direct. La duree d'un segment CLOS est donc
+ * gardee, et la lecture repetee ne touche plus le disque.
+ */
+test('la duree d un segment clos est mise en cache', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { segmentDurations } = require('../dist-electron/main/replay.js');
+
+  const box = (type, body) => {
+    const buffer = Buffer.alloc(8 + body.length);
+    buffer.writeUInt32BE(8 + body.length, 0);
+    buffer.write(type, 4, 'latin1');
+    body.copy(buffer, 8);
+    return buffer;
+  };
+  // mvhd version 0 : version+flags (4) + dates (8) + timescale (4) + duration (4).
+  const mvhd = (timescale, duration) => {
+    const body = Buffer.alloc(4 + 8 + 4 + 4);
+    body.writeUInt32BE(timescale, 12);
+    body.writeUInt32BE(duration, 16);
+    return box('mvhd', body);
+  };
+  const segment = Buffer.concat([box('ftyp', Buffer.alloc(8, 0)), box('moov', mvhd(1000, 2000))]);
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-cache-'));
+  const dir = path.join(root, 'live');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'a.mp4');
+  fs.writeFileSync(file, segment);
+
+  const first = await segmentDurations(root, 'live');
+  assert.equal(first.length, 1);
+  assert.ok(Math.abs(first[0].seconds - 2) < 1e-6, `2 s attendues, obtenue ${first[0].seconds}`);
+
+  // On rend le fichier illisible sans changer sa taille : si la duree etait
+  // relue, elle serait perdue. Un cache correct renvoie encore 2 s.
+  fs.chmodSync(file, 0o000);
+  let second = [];
+  try {
+    second = await segmentDurations(root, 'live');
+  } finally {
+    fs.chmodSync(file, 0o644);
+  }
+  assert.ok(Math.abs(second[0].seconds - 2) < 1e-6, 'la duree memorisee est reutilisee');
+
+  // Une taille differente invalide l'entree : le segment a ete reecrit.
+  const enlarged = Buffer.concat([segment, Buffer.alloc(64, 0)]);
+  fs.writeFileSync(file, enlarged);
+  const third = await segmentDurations(root, 'live');
+  assert.equal(third.length, 1, 'le segment reste lisible apres reecriture');
+
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+/**
  * La selection d'une plage de replay s'appuie sur la duree reelle des segments.
  *
  * On verifie qu'une plage « des 30 dernieres secondes » retient bien les

@@ -21,7 +21,7 @@ import path from 'node:path';
 import type { AppSettings, ReplayResult, ReplayState } from '../shared/types';
 import type { Logger } from './logger';
 import { resolveRecordingDir, RECORD_PART_DURATION } from './recording';
-import { concatFragmentedMp4Files, fmp4SegmentSeconds } from './fmp4';
+import { concatFragmentedMp4Files, fmp4HeaderSeconds, fmp4SegmentSeconds } from './fmp4';
 
 /**
  * Duree supposee d'un segment, en secondes.
@@ -116,6 +116,22 @@ export interface BufferSegment {
 }
 
 /**
+ * Durees deja lues, par fichier.
+ *
+ * Un segment CLOS ne change plus : sa duree peut donc etre gardee. Sans ce
+ * cache, chaque interrogation de la memoire relisait l'en-tete de tous les
+ * segments (quatre flux de 30 segments = ~23 Mo de disque toutes les 2 s
+ * pendant le direct, et autant a chaque requete du panneau distant).
+ *
+ * La cle porte le nom ET la taille du fichier : si MediaMTX reecrit un
+ * segment, la taille change et la duree est relue.
+ */
+const durationCache = new Map<string, { size: number; seconds: number }>();
+
+/** Taille au-dela de laquelle le cache est purge (segments purges par MediaMTX). */
+const DURATION_CACHE_LIMIT = 4000;
+
+/**
  * Duree d'un segment, en secondes.
  *
  * La duree vient de l'en-tete (`mvhd`), qui se lit dans les premiers octets :
@@ -129,13 +145,31 @@ async function segmentDuration(file: string): Promise<number> {
     const handle = await fs.open(file, 'r');
     try {
       const size = (await handle.stat()).size;
+      const cached = durationCache.get(file);
+      if (cached && cached.size === size) return cached.seconds;
+
       const length = Math.min(size, SEGMENT_HEAD_BYTES);
       const head = Buffer.alloc(length);
       await handle.read(head, 0, length, 0);
+
+      // Un segment encore en cours d'ecriture a un `mvhd` a zero. Seule une
+      // duree issue du `mvhd` est donc fiable : on ne memorise QUE celle-la.
+      // Les autres (repli sur les `trun`, segment tronque) sont recalculees au
+      // passage suivant, car le fichier peut encore grandir.
+      const headerSeconds = fmp4HeaderSeconds(head);
+      if (headerSeconds > 0) {
+        durationCache.set(file, { size, seconds: headerSeconds });
+        if (durationCache.size > DURATION_CACHE_LIMIT) {
+          durationCache.clear();
+          durationCache.set(file, { size, seconds: headerSeconds });
+        }
+        return headerSeconds;
+      }
+
       const fromHead = fmp4SegmentSeconds(head);
       if (fromHead > 0) return fromHead;
-      // L'en-tete n'etait pas dans les premiers octets : on relit tout.
       if (size > length && file.endsWith('.mp4')) {
+        // L'en-tete n'etait pas dans les premiers octets : on relit tout.
         const whole = Buffer.alloc(size);
         await handle.read(whole, 0, size, 0);
         const fromWhole = fmp4SegmentSeconds(whole);
@@ -147,6 +181,7 @@ async function segmentDuration(file: string): Promise<number> {
     }
   } catch {
     // Segment disparu (purge du tampon) : on ne bloque pas le reste.
+    durationCache.delete(file);
     return BUFFER_SEGMENT_SECONDS;
   }
 }
@@ -154,11 +189,10 @@ async function segmentDuration(file: string): Promise<number> {
 /** Segments du tampon avec leur duree reelle, du plus ancien au plus recent. */
 export async function segmentDurations(configured: string, streamPath: string): Promise<BufferSegment[]> {
   const files = await listBufferSegments(configured, streamPath);
-  const segments: BufferSegment[] = [];
-  for (const file of files) {
-    segments.push({ file, seconds: await segmentDuration(file) });
-  }
-  return segments;
+  // En parallele : les durees sont independantes, et une lecture en serie
+  // allongeait le cycle d'interrogation a mesure que le tampon grandissait.
+  const seconds = await Promise.all(files.map((file) => segmentDuration(file)));
+  return files.map((file, index) => ({ file, seconds: seconds[index] }));
 }
 
 /**

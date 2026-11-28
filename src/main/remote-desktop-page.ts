@@ -107,6 +107,7 @@ export function renderRemoteDesktopPage(options: RemoteDesktopPageOptions): stri
     replayDisabled: t('remote.replayDisabled'),
     replayUnavailable: t('remote.replayUnavailable'),
     replayThumbAgo: t('remote.replayThumbAgo'),
+    playLimit: t('remote.playLimit'),
   };
 
   return `<!doctype html>
@@ -299,6 +300,14 @@ export function renderRemoteDesktopPage(options: RemoteDesktopPageOptions): stri
   var recorders = {};
   /** Vrai une fois la grille construite : on ne la reconstruit plus ensuite. */
   var gridReady = false;
+  /**
+   * Nombre maximal de flux lus en meme temps.
+   *
+   * Un navigateur ne decode pas confortablement quatre images 1080p : au-dela
+   * de deux, il finit par mettre la lecture en pause de lui-meme. On plafonne
+   * donc, et on previent l'operateur au lieu de tout lancer.
+   */
+  var MAX_PLAYBACK = 2;
 
   function token() { try { return localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; } }
   function setToken(v) { try { localStorage.setItem(TOKEN_KEY, v); } catch (e) {} }
@@ -411,14 +420,17 @@ export function renderRemoteDesktopPage(options: RemoteDesktopPageOptions): stri
   function loadHlsLibrary(callback) {
     if (window.Hls) { callback(); return; }
     // hls.js est servi par MediaMTX, via notre relais : aucune ressource
-    // externe, et rien a installer cote navigateur.
+    // externe, et rien a installer cote navigateur. On le demande sur
+    // l'adresse du flux lui-meme (chaque flux le sert), sans repli code en dur
+    // sur un chemin qui pourrait ne pas exister.
     var first = (state && state.streams && state.streams[0]) || null;
     var base = first ? first.hls : '';
-    var src = base ? base.replace(/index\\.m3u8.*$/, 'hls.min.js') : '/hls/live/hls.min.js';
+    var src = base ? base.replace(/index\\.m3u8.*$/, 'hls.min.js') : '';
+    if (!src) { callback(false); return; }
     var script = document.createElement('script');
     script.src = src;
-    script.onload = callback;
-    script.onerror = callback;
+    script.onload = function () { callback(Boolean(window.Hls)); };
+    script.onerror = function () { callback(false); };
     document.head.appendChild(script);
   }
 
@@ -580,8 +592,16 @@ export function renderRemoteDesktopPage(options: RemoteDesktopPageOptions): stri
       video.src = src;
       video.play().catch(function () {});
     } else {
-      loadHlsLibrary(function () {
-        if (playing[id] && playing[id].mode === 'hls') attach();
+      loadHlsLibrary(function (ready) {
+        if (!playing[id] || playing[id].mode !== 'hls') return;
+        if (!ready || !window.Hls) {
+          // La bibliotheque n'a pas pu etre chargee : on le dit, au lieu de
+          // laisser une image noire sans explication.
+          stopPlayback(card);
+          toast(L.replayUnavailable || L.failed, true);
+          return;
+        }
+        attach();
       });
     }
   }
@@ -1155,7 +1175,21 @@ export function renderRemoteDesktopPage(options: RemoteDesktopPageOptions): stri
     card.setAttribute('data-webrtc', s.webrtc || '');
     card.setAttribute('data-whep', s.whep || '');
     var playable = isPlayable(s);
+    var wasOffline = card.classList.contains('offline');
     card.classList.toggle('offline', !playable);
+
+    // Un flux qui tombe pendant qu'on le regarde laissait la session de
+    // lecture en place : au retour, le bouton « Lire » etait remplace par les
+    // commandes « hors ligne », et la lecture ne repartait jamais. On libere
+    // donc la session des que le flux n'est plus publiant ; l'operateur
+    // relance d'un clic quand il revient (et l'etat des boutons est correct).
+    if (!playable && playing[s.id]) {
+      stopPlayback(card);
+      if (!wasOffline) {
+        // On ne previent qu'a la transition, pas a chaque rafraichissement.
+        toast(L.offline, true);
+      }
+    }
 
     card.querySelector('.name').textContent = s.name || s.path;
     var meta = [];
@@ -1333,8 +1367,15 @@ export function renderRemoteDesktopPage(options: RemoteDesktopPageOptions): stri
 
     if (button.hasAttribute('data-play')) {
       var id = card.getAttribute('data-id');
-      if (playing[id]) stopPlayback(card);
-      else startPlayback(card);
+      if (playing[id]) { stopPlayback(card); return; }
+      // Plafond de lectures simultanees : au-dela, le navigateur met la
+      // lecture en pause de lui-meme et l'operateur croit le flux en panne.
+      var active = Object.keys(playing).length;
+      if (active >= MAX_PLAYBACK) {
+        toast(L.playLimit.replace('{max}', String(MAX_PLAYBACK)), true);
+        return;
+      }
+      startPlayback(card);
       return;
     }
     if (button.hasAttribute('data-live')) { jumpToLive(card); return; }
@@ -1363,9 +1404,22 @@ export function renderRemoteDesktopPage(options: RemoteDesktopPageOptions): stri
     }
     if (button.hasAttribute('data-all')) {
       var mode = button.getAttribute('data-all');
-      app.querySelectorAll('.card[data-id]').forEach(function (c) {
-        if (mode === 'play') startPlayback(c);
-        else stopPlayback(c);
+      var cards = Array.prototype.slice.call(app.querySelectorAll('.card[data-id]'));
+      if (mode !== 'play') {
+        cards.forEach(function (c) { stopPlayback(c); });
+        return;
+      }
+      // On ne lance PAS tout d'un coup : quatre decodeurs demarres ensemble
+      // saturent le decodeur du navigateur, qui met alors la lecture en pause
+      // de lui-meme. On demarre les flux l'un apres l'autre, a 400 ms
+      // d'intervalle, et on s'arrete au-dela de MAX_PLAYBACK.
+      var playable = cards.filter(function (c) { return !playing[c.getAttribute('data-id')]; });
+      var allowed = playable.slice(0, MAX_PLAYBACK);
+      if (playable.length > allowed.length) {
+        toast(L.playLimit.replace('{max}', String(MAX_PLAYBACK)), true);
+      }
+      allowed.forEach(function (card, index) {
+        setTimeout(function () { startPlayback(card); }, index * 400);
       });
       return;
     }

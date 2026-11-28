@@ -104,6 +104,16 @@ export interface RemoteActions {
    */
   buildReplay?: (id: string, options: { fromSeconds?: number; toSeconds?: number }) =>
     Promise<{ ok: boolean; file?: string; seconds?: number; message: string }>;
+  /**
+   * Duree de replay deja connue, en secondes (lecture SYNCHRONE, sans disque).
+   *
+   * Le panneau distant interroge l'etat toutes les 2 s. Relire le tampon a
+   * chaque requete coutait cher (quatre flux de 30 segments = ~23 Mo de disque
+   * toutes les 2 s, par appareil connecte) et ralentissait tout le poste
+   * pendant le direct. On sert donc la valeur deja tenue a jour par la boucle
+   * d'interrogation de StreamControl.
+   */
+  getReplaySeconds?: (id: string) => number;
 }
 
 /** Echappe le texte insere dans le HTML. */
@@ -219,7 +229,9 @@ export class WebPagesServer {
     { file: string; directory: string; token: string; at: number; seconds: number }
   >();
   /** Clip en cours d'assemblage, par flux : evite d'en lancer plusieurs. */
-  private readonly clipBuilds = new Map<string, Promise<string | null>>();
+  private readonly clipBuilds = new Map<string, Promise<{ token: string; seconds: number } | null>>();
+  /** Balayage regulier des fichiers temporaires (clips, extraits d'appareils). */
+  private sweepTimer: NodeJS.Timeout | null = null;
 
   constructor(options: WebPagesOptions) {
     this.logger = options.logger;
@@ -278,7 +290,28 @@ export class WebPagesServer {
   /** Ouvre une seule tentative d'ecoute. */
   private listen(port: number): Promise<void> {
     return new Promise<void>((resolve, reject) => {
-      const server = http.createServer((request, response) => this.handle(request, response));
+      // `handle` est asynchrone : sans ce `.catch`, une erreur (segment
+      // disparu, disque plein, JSON invalide) devenait une promesse rejetee
+      // non geree, qui pouvait faire tomber le processus EN PLEIN DIRECT.
+      // On repond alors une erreur propre, et le serveur reste en vie.
+      const server = http.createServer((request, response) => {
+        Promise.resolve(this.handle(request, response)).catch((error: unknown) => {
+          this.failRequest(request, response, error);
+        });
+      });
+
+      // Les clips du tampon et les extraits d'appareils vivent dans des
+      // dossiers temporaires. Sans balayage REGULIER, un direct de plusieurs
+      // heures (ou un appareil qui ferme sa page avant de telecharger)
+      // laissait des fichiers s'accumuler jusqu'a saturer le disque. Un
+      // passage toutes les minutes suffit, et ne coute rien.
+      if (!this.sweepTimer) {
+        this.sweepTimer = setInterval(() => {
+          this.sweepBufferClips();
+          this.sweepPendingReplays();
+        }, 60_000);
+        this.sweepTimer.unref?.();
+      }
 
       const onError = (error: NodeJS.ErrnoException) => {
         server.removeAllListeners();
@@ -296,6 +329,10 @@ export class WebPagesServer {
   }
 
   async stop(): Promise<void> {
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = null;
+    }
     if (!this.server) return;
     const server = this.server;
     this.server = null;
@@ -322,6 +359,32 @@ export class WebPagesServer {
     return this.getActivePort() || this.port;
   }
 
+  /**
+   * Repond proprement a une requete dont le traitement a echoue.
+   *
+   * Sans cela, une erreur dans une route asynchrone (clip introuvable, disque
+   * plein, JSON invalide) laissait la requete sans reponse : le navigateur
+   * attendait indefiniment, et la promesse rejetee pouvait faire tomber le
+   * processus pendant le direct.
+   */
+  private failRequest(
+    request: http.IncomingMessage,
+    response: ServerResponse,
+    error: unknown,
+  ): void {
+    const message = error instanceof Error ? error.message : String(error);
+    this.logger.warn('web', `Requete ${request.url ?? ''} en echec : ${message}`);
+    try {
+      if (!response.headersSent) {
+        this.sendJson(response, 500, { ok: false, message: 'Erreur interne.' });
+      } else {
+        response.end();
+      }
+    } catch {
+      // La reponse est deja fermee : rien de plus a faire.
+    }
+  }
+
   private handle(request: http.IncomingMessage, response: ServerResponse): void {
     response.setHeader('Cache-Control', 'no-store');
     // Les pages du poste (apercu, pellicule du replay) interrogent ce serveur
@@ -345,7 +408,9 @@ export class WebPagesServer {
     // repondre meme quand MediaMTX est arrete, sinon on ne peut pas s'en servir
     // pour le redemarrer. C'est tout l'interet d'un panneau de controle.
     if (segments[0] === 'remote') {
-      void this.handleRemote(request, response, segments);
+      void this.handleRemote(request, response, segments).catch((error: unknown) => {
+        this.failRequest(request, response, error);
+      });
       return;
     }
 
@@ -377,10 +442,14 @@ export class WebPagesServer {
       // page fixe ainsi la video qu'elle va lire, sans risquer de la voir
       // remplacee en cours de lecture.
       if (segments.length === 3 && segments[2] === 'new') {
-        void this.prepareClip(response, segments[1]);
+        void this.prepareClip(response, segments[1]).catch((error: unknown) => {
+          this.failRequest(request, response, error);
+        });
         return;
       }
-      void this.serveBufferClip(request, response, segments.slice(1).join('/'));
+      void this.serveBufferClip(request, response, segments.slice(1).join('/')).catch((error: unknown) => {
+        this.failRequest(request, response, error);
+      });
       return;
     }
 
@@ -679,40 +748,37 @@ export class WebPagesServer {
    */
   private async newBufferClip(streamId: string): Promise<{ token: string; seconds: number } | null> {
     // Un assemblage a la fois par flux : deux demandes simultanees (apercu et
-    // pellicule) doivent partager le meme fichier.
+    // pellicule) doivent partager le meme fichier. On memorise le RESULTAT et
+    // non le fichier : deux demandes concurrentes recoivent ainsi le meme
+    // jeton, et non un jeton remplace entre-temps par le balayage.
     const pending = this.clipBuilds.get(streamId);
-    if (pending) {
-      const file = await pending;
-      const current = this.currentClips.get(streamId);
-      return file && current ? { token: current.token, seconds: current.seconds } : null;
-    }
+    const build =
+      pending ??
+      (async (): Promise<{ token: string; seconds: number } | null> => {
+        const result = await this.streams.buildBufferClip(streamId);
+        if (!result.ok || !result.file) return null;
 
-    const build = (async () => {
-      const result = await this.streams.buildBufferClip(streamId);
-      if (!result.ok || !result.file) return null;
-
-      const token = randomUUID();
-      const directory = result.directory ?? path.dirname(result.file);
-      const at = Date.now();
-      // L'ancien clip courant reste telechargeable un moment : un lecteur en
-      // cours finit sa lecture au lieu de voir le fichier disparaitre.
-      const previous = this.currentClips.get(streamId);
-      if (previous) {
-        this.bufferClips.set(`${streamId}:${previous.token}`, { file: previous.file, directory: previous.directory, at });
-      }
-      this.bufferClips.set(`${streamId}:${token}`, { file: result.file, directory, at });
-      this.currentClips.set(streamId, { file: result.file, directory, token, at, seconds: result.seconds ?? 0 });
-      this.sweepBufferClips();
-      return result.file;
-    })();
+        const token = randomUUID();
+        const directory = result.directory ?? path.dirname(result.file);
+        const at = Date.now();
+        // L'ancien clip courant reste telechargeable un moment : un lecteur en
+        // cours finit sa lecture au lieu de voir le fichier disparaitre.
+        const previous = this.currentClips.get(streamId);
+        if (previous) {
+          this.bufferClips.set(`${streamId}:${previous.token}`, { file: previous.file, directory: previous.directory, at });
+        }
+        this.bufferClips.set(`${streamId}:${token}`, { file: result.file, directory, at });
+        const entry = { file: result.file, directory, token, at, seconds: result.seconds ?? 0 };
+        this.currentClips.set(streamId, entry);
+        this.sweepBufferClips();
+        return { token, seconds: entry.seconds };
+      })();
 
     this.clipBuilds.set(streamId, build);
     try {
-      const file = await build;
-      const current = this.currentClips.get(streamId);
-      return file && current ? { token: current.token, seconds: current.seconds } : null;
+      return await build;
     } finally {
-      this.clipBuilds.delete(streamId);
+      if (this.clipBuilds.get(streamId) === build) this.clipBuilds.delete(streamId);
     }
   }
 
@@ -1065,17 +1131,16 @@ export class WebPagesServer {
   private async remoteState(permissions: RemotePermissions): Promise<unknown> {
     // Duree reellement memorisee par flux : l'appareil ne doit pas proposer plus
     // que ce qui existe (le serveur le refuserait de toute facon).
+    //
+    // On lit le CACHE tenu a jour par la boucle d'interrogation, et non le
+    // disque : le panneau distant interroge cet etat toutes les 2 s, et relire
+    // tous les segments a chaque fois saturait le disque du poste pendant le
+    // direct (quatre flux = ~23 Mo par requete).
     const available = new Map<string, number>();
     if (this.getReplayConfig?.().enabled) {
-      await Promise.all(
-        this.streams.list().map(async (endpoint) => {
-          try {
-            available.set(endpoint.id, await this.streams.replayAvailable(endpoint.id));
-          } catch {
-            available.set(endpoint.id, 0);
-          }
-        }),
-      );
+      for (const endpoint of this.streams.list()) {
+        available.set(endpoint.id, this.remoteActions?.getReplaySeconds?.(endpoint.id) ?? 0);
+      }
     }
 
     return {
