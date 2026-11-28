@@ -1,9 +1,48 @@
 # StreamControl 2.0.2 — journal des modifications
 
-Correctifs et nouveautés, par-dessus la 2.0.1. Branche de travail : `v2.0.0`
+Correctifs et nouveautés, par-dessus la 2.0.1. Branche de travail : `V.2.0.2`
 (le tag `v2.0.2` pointe dessus).
 
-## 0 bis. Troisieme passe de correctifs (cette session)
+## 0 ter. Correctifs de la session du 14/11 (direct a 4 flux)
+- **Panneau distant : plus de saturation du disque.** `/remote/state` relisait
+  TOUT le tampon a chaque requete : quatre flux de 30 segments representaient
+  ~23 Mo de disque toutes les 2 s, par appareil connecte, ce qui ralentissait
+  MediaMTX donc la diffusion. Il lit desormais un cache tenu a jour, et la
+  duree d'un segment clos n'est plus jamais relue.
+- **Plus de risque d'arret en direct.** Le serveur de pages appelait ses routes
+  asynchrones sans `.catch` : une erreur banale (segment purge, disque plein)
+  devenait un rejet non gere, capable de faire tomber le processus. Elle repond
+  maintenant une erreur propre.
+- **« Tout lire » ne sature plus le navigateur.** Quatre decodeurs demarres
+  d'un coup se mettaient en pause d'eux-memes ; la lecture est plafonnee a deux
+  flux simultanes, echelonnes, avec un message clair.
+- **Panneau distant : un flux qui tombe peut etre relance.** Sa session de
+  lecture n'etait jamais liberee, donc au retour la carte restait « hors ligne »
+  sans bouton Lire. `hls.min.js` n'a plus de chemin code en dur, et un echec
+  de chargement est signale au lieu de laisser une image noire.
+- **Fichiers temporaires nettoyes.** Clips d'apercu et extraits d'appareils
+  vivaient dans des dossiers temporaires sans balayage : un direct de plusieurs
+  heures pouvait remplir le disque. Balayage chaque minute, assemblages limites
+  a deux en parallele.
+- **Replay : duree fiable apres une coupure.** Apres un arret puis une reprise,
+  la duree annoncee cumulait les deux publications (17 s annoncees pour 2 s
+  reelles, extrait refuse). Les segments d'une publication precedente sont
+  ignores a la lecture, sans jamais etre supprimes.
+- **OBS : moins de charge a trois flux.** Les sources navigateur sont delogees
+  hors scene (OBS gardait en lecture les sources de TOUTES les scenes), le rendu
+  est plafonne a 30 images/s par source, et la page `/embed` n'utilise plus le
+  mode faible latence de hls.js. Un conseil de reglage s'affiche dans la vue
+  OBS.
+- **Deconnexions en chaine : la cause est desormais expliquee.** MediaMTX
+  n'accepte qu'UNE source par adresse : a l'arrivee d'une seconde, il ejecte la
+  premiere. Deux cameras sur la meme adresse se remplacent donc sans arret.
+  L'application detecte le changement de source en cours de publication, les
+  reconnexions en rafale, et l'explique dans le journal avec les adresses en
+  cause et la marche a suivre. Un badge « N sources sur cette adresse » apparait
+  dans l'onglet Flux.
+- Chiffres : **53 unitaires · 568 e2e · 0 echec.**
+
+## 0 bis. Troisieme passe de correctifs (session precedente)
 - **Replay : la duree annoncee est enfin juste.** La duree d'un segment etait
   calculee en lisant seulement ses 256 premiers Ko et en sommant les `trun` :
   un segment de 2 s n'etait compte que pour 1,2 s. Resultat : une memoire

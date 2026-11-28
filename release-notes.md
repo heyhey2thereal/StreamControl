@@ -37,6 +37,32 @@ Disponible sur **Windows**, **macOS** et **Linux**.
 
 ## Corrections
 
+- **Direct à plusieurs caméras : plus de déconnexions en chaîne.** MediaMTX
+  n'accepte qu'une seule source par adresse. Deux caméras réglées sur la même
+  adresse se remplacent donc sans arrêt, et l'image saute. L'application détecte
+  maintenant le conflit, l'explique dans le journal avec les adresses en cause,
+  et affiche « N sources sur cette adresse » dans l'onglet Flux. La solution :
+  une adresse différente par caméra (`/cam1`, `/cam2`, `/cam3`).
+
+- **Panneau distant : plus de saturation du disque.** L'état était recalculé en
+  relisant tout le tampon à chaque requête — environ 23 Mo toutes les 2 secondes
+  pour quatre flux, par appareil connecté. Il lit désormais un cache, et la
+  durée d'un segment déjà lu n'est plus jamais recalculée.
+
+- **Plus d'arrêt possible en plein direct.** Une erreur banale dans le serveur
+  de pages (segment purgé, disque plein) pouvait faire tomber le processus.
+  Elle est maintenant interceptée et répond une erreur propre.
+
+- **Panneau distant : un flux qui tombe peut être relancé.** Sa session de
+  lecture restait bloquée, donc au retour la carte affichait « hors ligne » sans
+  bouton Lire. « Tout lire » est aussi plafonné à deux flux simultanés : quatre
+  décodeurs démarrés d'un coup se mettaient en pause d'eux-mêmes.
+
+- **OBS : moins de charge avec trois flux.** Les sources navigateur sont
+  délogées hors scène (OBS gardait en lecture les sources de toutes les scènes),
+  le rendu est plafonné à 30 images/s par source, et la page utilisée dans OBS
+  n'active plus le mode faible latence, très gourmand.
+
 - **Replay : la durée annoncée est enfin juste.** La durée d'un segment était
   calculée sur ses seuls 256 premiers Ko : un segment de 2 s n'était compté que
   pour 1,2 s. La mémoire annoncée était donc très en dessous de la réalité, et
@@ -260,8 +286,11 @@ faut l'autorisation « Enregistrer la lecture dans le navigateur ».
 | `src/renderer/views/ObsView.tsx` | Boutons Affiché / Noir, aperçu des cellules noires |
 | `src/renderer/styles/global.css` | Styles replay, boutons Affiché / Noir |
 | `tests/e2e/replay.mjs`, `obs.mjs`, `player.mjs`, `remote.mjs`, `app-smoke.mjs` | Couverture |
+| `tests/e2e/multi-stream.mjs` | Quatre flux RTMP simultanés, replay de chacun |
+| `tests/e2e/reconnect.mjs` | Flux coupé puis republié, mémoire qui repart de zéro |
+| `tests/e2e/source-conflict.mjs` | Deux sources sur la même adresse (déconnexions en chaîne) |
 | `tests/obs-ws-server.mjs` | Suivi de `SetSceneItemEnabled` |
-| `tests/logic.test.mjs` | Durée réelle d'un segment fMP4, sélection d'une plage de replay, réglages bornés |
+| `tests/logic.test.mjs` | Durée réelle d'un segment fMP4 et cache, sélection d'une plage de replay, réglages bornés |
 | `package.json` | Version 2.0.2 |
 
 ---
