@@ -92,8 +92,43 @@ export function replayPathOptions(settings: AppSettings, streamPath: string): {
   };
 }
 
-/** Segments du tampon pour un flux, du plus ancien au plus recent. */
-export async function listBufferSegments(configured: string, streamPath: string): Promise<string[]> {
+/**
+ * Instant de debut d'un segment, deduit de son nom de fichier.
+ *
+ * MediaMTX nomme chaque segment d'apres l'heure a laquelle il l'ouvre
+ * (`%Y-%m-%d_%H-%M-%S-%f`). On s'en sert pour ne garder que la publication
+ * courante : c'est plus fiable que la date de modification du fichier, qui
+ * peut etre anterieure au segment pour d'anciens fichiers recopies.
+ *
+ * @returns l'instant en millisecondes, ou null si le nom ne le dit pas.
+ */
+function segmentStartedAt(name: string): number | null {
+  // `2026-11-14_10-32-05-123456.mp4` : la partie apres le dernier `_`.
+  const match = /_(\d{2})-(\d{2})-(\d{2})-(\d+)\.(?:mp4|ts)$/.exec(name);
+  if (!match) return null;
+  const [, hours, minutes, seconds, fraction] = match;
+  const day = /\d{4}-\d{2}-\d{2}/.exec(name)?.[0];
+  if (!day) return null;
+  const stamp = Date.parse(`${day}T${hours}:${minutes}:${seconds}Z`);
+  if (Number.isNaN(stamp)) return null;
+  // La partie fractionnaire est en microsecondes.
+  return stamp + Number(fraction.slice(0, 6).padEnd(6, '0')) / 1000;
+}
+
+/**
+ * Segments du tampon pour un flux, du plus ancien au plus recent.
+ *
+ * @param since instant (ms), optionnel : ne garder que les segments ouverts a
+ *   partir de cet instant. C'est ainsi qu'on ecarte, SANS RIEN SUPPRIMER, les
+ *   segments d'une publication precedente que MediaMTX n'a pas encore purges.
+ *   Les effacer serait risque : le premier segment de la publication courante
+ *   peut avoir ete cree avant que l'interruption ne soit constatee.
+ */
+export async function listBufferSegments(
+  configured: string,
+  streamPath: string,
+  since?: number,
+): Promise<string[]> {
   const dir = path.join(replayBufferDir(configured), streamPath);
   try {
     const entries = await fs.readdir(dir);
@@ -102,6 +137,13 @@ export async function listBufferSegments(configured: string, streamPath: string)
       // lus pour ne pas perdre un replay deja en place au moment de la mise a
       // jour). Les deux se concatenent : fmp4 par `fmp4.ts`, ts brut.
       .filter((name) => name.endsWith('.mp4') || name.endsWith('.ts'))
+      .filter((name) => {
+        if (since === undefined) return true;
+        const started = segmentStartedAt(name);
+        // Un nom inhabituel n'est jamais ecarte : mieux vaut compter un
+        // segment de trop que perdre un replay.
+        return started === null || started >= since;
+      })
       .sort()
       .map((name) => path.join(dir, name));
   } catch {
@@ -187,8 +229,12 @@ async function segmentDuration(file: string): Promise<number> {
 }
 
 /** Segments du tampon avec leur duree reelle, du plus ancien au plus recent. */
-export async function segmentDurations(configured: string, streamPath: string): Promise<BufferSegment[]> {
-  const files = await listBufferSegments(configured, streamPath);
+export async function segmentDurations(
+  configured: string,
+  streamPath: string,
+  since?: number,
+): Promise<BufferSegment[]> {
+  const files = await listBufferSegments(configured, streamPath, since);
   // En parallele : les durees sont independantes, et une lecture en serie
   // allongeait le cycle d'interrogation a mesure que le tampon grandissait.
   const seconds = await Promise.all(files.map((file) => segmentDuration(file)));
@@ -205,8 +251,12 @@ export async function segmentDurations(configured: string, streamPath: string): 
  * secondes que l'apercu n'en pouvait lire (l'apercu s'arretait avant la fin de
  * la selection et repartait en arriere).
  */
-export async function usableSegments(configured: string, streamPath: string): Promise<BufferSegment[]> {
-  const segments = await segmentDurations(configured, streamPath);
+export async function usableSegments(
+  configured: string,
+  streamPath: string,
+  since?: number,
+): Promise<BufferSegment[]> {
+  const segments = await segmentDurations(configured, streamPath, since);
   return segments.slice(0, -1);
 }
 
@@ -247,8 +297,12 @@ export function selectSegments(
  * c'est exactement ce qu'un extrait pourra relire. Compter le segment en cours
  * annoncait plus de secondes que l'apercu n'en lisait.
  */
-export async function bufferSeconds(configured: string, streamPath: string): Promise<number> {
-  const segments = await usableSegments(configured, streamPath);
+export async function bufferSeconds(
+  configured: string,
+  streamPath: string,
+  since?: number,
+): Promise<number> {
+  const segments = await usableSegments(configured, streamPath, since);
   const total = segments.reduce((sum, segment) => sum + segment.seconds, 0);
   // Arrondi : la somme de durees flottantes donne sinon des valeurs du genre
   // 962.9999999999 s, que l'interface affiche telles quelles.
@@ -285,45 +339,6 @@ export async function clearReplayBuffer(configured: string, streamPath: string):
 }
 
 /**
- * Supprime les segments du tampon anterieurs a un instant donne.
- *
- * Le tampon doit refleter la publication EN COURS. Or MediaMTX ne purge un
- * segment qu'apres `recordDeleteAfter` : quand un flux s'arrete puis republie,
- * les segments de la publication precedente restent sur le disque et gonflent
- * la duree annoncee (un flux publie depuis 31 s annoncait ainsi 59 s). On
- * ecarte donc, a la reprise de la publication, tout segment ecrit avant elle.
- *
- * @param since horodatage (ms) du debut de la publication courante.
- * @returns le nombre de segments supprimes.
- */
-export async function pruneReplayBufferBefore(
-  configured: string,
-  streamPath: string,
-  since: number,
-): Promise<number> {
-  const dir = path.join(replayBufferDir(configured), streamPath);
-  let removed = 0;
-  try {
-    for (const name of await fs.readdir(dir)) {
-      if (!name.endsWith('.mp4') && !name.endsWith('.ts')) continue;
-      const file = path.join(dir, name);
-      try {
-        const stat = await fs.stat(file);
-        if (stat.mtimeMs < since) {
-          await fs.rm(file, { force: true });
-          removed += 1;
-        }
-      } catch {
-        // Segment disparu entre-temps : rien a faire.
-      }
-    }
-  } catch {
-    // Dossier absent : rien a purger.
-  }
-  return removed;
-}
-
-/**
  * Options de sauvegarde d'un replay.
  *
  * `fromSeconds` et `toSeconds` expriment la plage a recuperer, comptee depuis
@@ -334,6 +349,14 @@ export async function pruneReplayBufferBefore(
 export interface SaveReplayOptions {
   fromSeconds?: number;
   toSeconds?: number;
+  /**
+   * Instant (ms) de debut de la publication courante.
+   *
+   * Ecarte, sans rien supprimer, les segments d'une publication precedente que
+   * MediaMTX n'a pas encore purges : sans cela, la duree annoncee cumulait les
+   * deux sessions (un flux republie depuis 31 s annoncait 59 s).
+   */
+  since?: number;
 }
 
 /** Resultat de la preparation d'un replay : segments choisis, ou refus. */
@@ -389,7 +412,7 @@ export async function planReplay(
 
   // Seuls les segments CLOS servent de reference, pour la duree disponible
   // comme pour la selection : c'est exactement ce qu'un extrait peut relire.
-  const segments = await usableSegments(settings.replay.path, streamPath);
+  const segments = await usableSegments(settings.replay.path, streamPath, options.since);
   const available = segments.reduce((sum, segment) => sum + segment.seconds, 0);
 
   if (segments.length === 0) {
@@ -506,8 +529,9 @@ export async function buildBufferClip(
   settings: AppSettings,
   streamPath: string,
   logger: Logger,
+  since?: number,
 ): Promise<ReplayClip> {
-  const usable = await usableSegments(settings.replay.path, streamPath);
+  const usable = await usableSegments(settings.replay.path, streamPath, since);
   if (usable.length === 0) return { ok: false, message: 'Le tampon est vide.' };
 
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'streamcontrol-clip-'));
@@ -558,7 +582,8 @@ export async function replayState(
   configured: string,
   streamPath: string,
   minimumSeconds = 30,
+  since?: number,
 ): Promise<ReplayState> {
-  const seconds = await bufferSeconds(configured, streamPath);
+  const seconds = await bufferSeconds(configured, streamPath, since);
   return { active: seconds > 0, availableSeconds: seconds, ready: seconds >= minimumSeconds };
 }

@@ -26,7 +26,7 @@ import type {
 import type { Logger } from './logger';
 import { describePublisher, type MediamtxManager, type MediamtxPathState } from './mediamtx-manager';
 import { buildPathOptions, resolveRecordingDir } from './recording';
-import { replayPathOptions, saveReplay, buildReplay, buildBufferClip, replayState, clearReplayBuffer, replayBufferDir, pruneReplayBufferBefore, type SaveReplayOptions, type ReplayBuild, type ReplayClip } from './replay';
+import { replayPathOptions, saveReplay, buildReplay, buildBufferClip, replayState, clearReplayBuffer, replayBufferDir, type SaveReplayOptions, type ReplayBuild, type ReplayClip } from './replay';
 import { CaptureManager } from './capture';
 import type { NetworkInfo } from '../shared/types';
 import type { SettingsStore } from './settings';
@@ -156,6 +156,15 @@ export class StreamController extends EventEmitter {
    * d'interrogation ne constate la reprise, et serait alors efface a tort.
    */
   private readonly disconnectedAt = new Map<string, number>();
+  /**
+   * Instant (ms) ou la publication COURANTE a commence, par identifiant de flux.
+   *
+   * Sert a ignorer, sans rien supprimer, les segments d'une publication
+   * precedente que MediaMTX n'a pas encore purges. Sans cela, la duree annoncee
+   * cumulait les deux sessions : le panneau distant promettait 17 s quand le
+   * disque n'en contenait que 2, et l'extrait etait refuse.
+   */
+  private readonly publishedSince = new Map<string, number>();
   /**
    * Capture des flux quand le replay occupe le reglage `record` de MediaMTX.
    * Voir capture.ts : c'est ce qui permet d'enregistrer ET de garder un tampon.
@@ -386,7 +395,7 @@ export class StreamController extends EventEmitter {
           return;
         }
         try {
-          const state = await replayState(settings.replay.path, endpoint.path, settings.replay.minimumSeconds);
+          const state = await replayState(settings.replay.path, endpoint.path, settings.replay.minimumSeconds, this.publishedSince.get(endpoint.id));
           this.replaySecondsCache.set(endpoint.id, state.availableSeconds);
           this.replaySecondsAt.set(endpoint.id, Date.now());
         } catch {
@@ -421,18 +430,23 @@ export class StreamController extends EventEmitter {
 
       if (connected) {
         this.connected.add(entry.name);
-        // Une NOUVELLE publication commence : le tampon ne doit refleter
-        // qu'elle. Les segments de la publication precedente restent sinon sur
-        // le disque (MediaMTX ne les purge qu'apres `recordDeleteAfter`) et
-        // gonflent la duree annoncee — un flux publie depuis 31 s annoncait
-        // ainsi 59 s. On efface tout ce qui a ete ecrit avant la deconnexion.
-        const since = this.disconnectedAt.get(entry.name);
-        if (since !== undefined && this.settings.get().replay.enabled) {
-          void pruneReplayBufferBefore(this.settings.get().replay.path, endpoint.path, since);
+        // Une NOUVELLE publication commence : seule sa memoire doit compter.
+        // MediaMTX ne purge les segments de la precedente qu'apres
+        // `recordDeleteAfter` ; ils gonflaient la duree annoncee (un flux
+        // publie depuis 31 s annoncait 59 s). On les IGNORE a la lecture, sans
+        // les supprimer : effacer un fichier que MediaMTX vient d'ouvrir pour
+        // la publication courante ferait perdre de vraies secondes.
+        const since =
+          this.disconnectedAt.get(entry.name) ??
+          this.publishedSince.get(endpoint.id) ??
+          Date.now();
+        this.publishedSince.set(endpoint.id, since);
+        if (this.settings.get().replay.enabled) {
           // La duree memorisee repart de zero : la valeur en cache decrivait la
           // publication precedente, et l'interface l'affichait encore un
           // instant apres la reprise.
           this.replaySecondsCache.set(endpoint.id, 0);
+          this.replaySecondsAt.delete(endpoint.id);
         }
         this.disconnectedAt.delete(entry.name);
         const who = describePublisher(entry.userAgent);
@@ -669,7 +683,10 @@ export class StreamController extends EventEmitter {
     const endpoint = this.registry.get(id);
     if (!endpoint) return { ok: false, message: 'Flux inconnu.' };
     const settings = this.settings.get();
-    return saveReplay(settings, endpoint.path, endpoint.name, this.logger, options);
+    return saveReplay(settings, endpoint.path, endpoint.name, this.logger, {
+      ...options,
+      since: options.since ?? this.publishedSince.get(id),
+    });
   }
 
   /**
@@ -687,7 +704,12 @@ export class StreamController extends EventEmitter {
     const endpoint = this.registry.get(id);
     if (!endpoint) return { ok: false, message: 'Flux inconnu.' };
     const settings = this.settings.get();
-    return this.enqueueAssembly(() => buildReplay(settings, endpoint.path, this.logger, options));
+    return this.enqueueAssembly(() =>
+      buildReplay(settings, endpoint.path, this.logger, {
+        ...options,
+        since: options.since ?? this.publishedSince.get(id),
+      }),
+    );
   }
 
   /**
@@ -724,7 +746,9 @@ export class StreamController extends EventEmitter {
     const endpoint = this.registry.get(id);
     if (!endpoint) return { ok: false, message: 'Flux inconnu.' };
     const settings = this.settings.get();
-    return this.enqueueAssembly(() => buildBufferClip(settings, endpoint.path, this.logger));
+    return this.enqueueAssembly(() =>
+      buildBufferClip(settings, endpoint.path, this.logger, this.publishedSince.get(id)),
+    );
   }
 
   /** Etat du replay pour un flux : memoire disponible et pret ou non. */
@@ -748,7 +772,7 @@ export class StreamController extends EventEmitter {
       };
     }
 
-    const state = await replayState(settings.replay.path, endpoint.path, settings.replay.minimumSeconds);
+    const state = await replayState(settings.replay.path, endpoint.path, settings.replay.minimumSeconds, this.publishedSince.get(id));
     this.replaySecondsCache.set(id, state.availableSeconds);
     this.replaySecondsAt.set(id, Date.now());
     return state;

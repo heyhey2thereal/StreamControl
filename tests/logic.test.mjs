@@ -1121,33 +1121,44 @@ test('la duree d un segment fMP4 vient de l en-tete mvhd', () => {
 });
 
 /**
- * Le tampon de replay ne garde pas les segments de la publication precedente.
+ * Le tampon ecarte les segments de la publication precedente, sans les effacer.
  *
- * Le defaut corrige : apres un arret puis une reprise, MediaMTX ne purge les
- * anciens segments qu'au bout de `recordDeleteAfter`. Ils restaient donc sur le
- * disque et gonflaient la duree annoncee (un flux publie depuis 31 s annoncait
- * 59 s). On efface, a la reprise, tout segment ecrit avant elle.
+ * Le defaut corrige : apres une reprise, MediaMTX n'a pas encore purge les
+ * segments de la publication precedente. Ils gonflaient la duree annoncee, et
+ * le panneau distant promettait un extrait que le disque ne contenait pas.
+ * On les IGNORE (filtre sur l'horodatage du nom) au lieu de les supprimer :
+ * effacer un fichier que MediaMTX vient d'ouvrir pour la publication courante
+ * ferait perdre de vraies secondes.
  */
-test('le tampon ecarte les segments de la publication precedente', async () => {
+test('le tampon ignore les segments de la publication precedente', async () => {
   const fs = require('node:fs');
   const os = require('node:os');
   const path = require('node:path');
-  const { pruneReplayBufferBefore } = require('../dist-electron/main/replay.js');
+  const { listBufferSegments } = require('../dist-electron/main/replay.js');
 
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-prune-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-since-'));
   const dir = path.join(root, 'live');
   fs.mkdirSync(dir, { recursive: true });
-  const old = path.join(dir, 'a.mp4');
-  const recent = path.join(dir, 'b.mp4');
-  fs.writeFileSync(old, 'x');
-  fs.writeFileSync(recent, 'y');
-  const past = Date.now() - 60_000;
-  fs.utimesSync(old, past / 1000, past / 1000);
+  // Deux segments nommes comme le fait MediaMTX, l'un ancien, l'autre recent.
+  const oldName = '2026-11-14_10-00-00-000000.mp4';
+  const recentName = '2026-11-14_10-30-00-000000.mp4';
+  fs.writeFileSync(path.join(dir, oldName), 'x');
+  fs.writeFileSync(path.join(dir, recentName), 'y');
 
-  const removed = await pruneReplayBufferBefore(root, 'live', Date.now() - 10_000);
-  assert.equal(removed, 1, 'un ancien segment est supprime');
-  assert.equal(fs.existsSync(old), false, 'le segment ancien a disparu');
-  assert.equal(fs.existsSync(recent), true, 'le segment recent est conserve');
+  const cutoff = Date.parse('2026-11-14T10:15:00Z');
+  const kept = await listBufferSegments(root, 'live', cutoff);
+  assert.deepEqual(kept.map((file) => path.basename(file)), [recentName], 'seul le segment recent est garde');
+  assert.equal(fs.existsSync(path.join(dir, oldName)), true, 'aucun fichier n est supprime');
+
+  const all = await listBufferSegments(root, 'live');
+  assert.equal(all.length, 2, 'les deux segments sont listes sans borne');
+
+  // Un nom inhabituel n'est jamais ecarte : mieux vaut compter un segment de
+  // trop que perdre un replay.
+  fs.writeFileSync(path.join(dir, 'inconnu.mp4'), 'z');
+  const withOdd = await listBufferSegments(root, 'live', cutoff);
+  assert.equal(withOdd.length, 2, 'un nom inhabituel reste compte');
+
   fs.rmSync(root, { recursive: true, force: true });
 });
 
